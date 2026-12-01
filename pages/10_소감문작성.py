@@ -2,6 +2,7 @@
 import streamlit as st
 from google import genai
 from google.genai import types
+import time
 
 # ==========================================
 # 1. 페이지 설정
@@ -21,6 +22,7 @@ st.markdown("""
 """)
 
 st.divider()
+
 
 # ==========================================
 # 2. 소감문 작성 단어 30개
@@ -59,9 +61,17 @@ WORD_LIST = [
     "이정표"
 ]
 
+
 # ==========================================
-# 3. Gemini API 연결
+# 3. Gemini 설정
 # ==========================================
+
+MODEL_NAME = "gemini-3.8-flash"
+
+MAX_RETRIES = 4
+
+RETRY_DELAYS = [2, 4, 8]
+
 
 def get_gemini_client():
 
@@ -75,14 +85,19 @@ def get_gemini_client():
         return genai.Client(api_key=api_key)
 
     except KeyError:
+
         st.error(
-            "Gemini API 키를 찾을 수 없습니다. "
-            "Streamlit Secrets에 gemini_api를 등록해 주세요."
+            "Gemini API 키를 찾을 수 없습니다.\n\n"
+            "Streamlit Cloud의 Settings → Secrets에서 "
+            "gemini_api를 등록해 주세요."
         )
+
         return None
 
     except Exception as e:
+
         st.error(f"API 연결 오류: {e}")
+
         return None
 
 
@@ -95,7 +110,34 @@ def count_characters(text):
 
 
 # ==========================================
-# 5. Gemini 소감문 생성 함수
+# 5. 일시적 오류인지 확인
+# ==========================================
+
+def is_temporary_error(error):
+
+    error_text = str(error).upper()
+
+    temporary_codes = [
+        "503",
+        "UNAVAILABLE",
+        "429",
+        "RESOURCE_EXHAUSTED",
+        "500",
+        "INTERNAL",
+        "502",
+        "504",
+        "TIMEOUT"
+    ]
+
+    return any(
+        code in error_text
+        for code in temporary_codes
+    )
+
+
+# ==========================================
+# 6. Gemini 소감문 생성
+#    자동 재시도 기능 포함
 # ==========================================
 
 def generate_reflection(
@@ -135,7 +177,7 @@ def generate_reflection(
 ③ 새롭게 배우고 깨달은 점
 ④ 앞으로의 실천 계획
 
-[반드시 포함해야 하는 단어]
+[반드시 활용해야 하는 단어]
 
 {words_text}
 
@@ -170,33 +212,71 @@ def generate_reflection(
 
     try:
 
-        with st.spinner(
-            "🤖 Gemini AI가 소감문을 작성하고 있습니다..."
-        ):
+        response = None
 
-            response = client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.7,
-                    max_output_tokens=4096
+        for attempt in range(MAX_RETRIES):
+
+            try:
+
+                with st.spinner(
+                    f"🤖 Gemini AI가 소감문을 작성하고 있습니다... "
+                    f"({attempt + 1}/{MAX_RETRIES})"
+                ):
+
+                    response = client.models.generate_content(
+                        model=MODEL_NAME,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            temperature=0.7,
+                            max_output_tokens=4096
+                        )
+                    )
+
+                if response and response.text:
+
+                    return response.text.strip()
+
+                raise Exception(
+                    "Gemini에서 빈 응답을 반환했습니다."
                 )
-            )
 
-        if not response.text:
-            st.error(
-                "AI가 소감문을 생성하지 못했습니다. "
-                "잠시 후 다시 시도해 주세요."
-            )
-            return None
+            except Exception as e:
 
-        return response.text.strip()
+                # 일시적인 서버 오류 확인
 
-    except Exception as e:
+                if is_temporary_error(e):
 
-        st.error(
-            f"소감문 생성 중 오류가 발생했습니다: {e}"
-        )
+                    if attempt < MAX_RETRIES - 1:
+
+                        wait_time = RETRY_DELAYS[attempt]
+
+                        st.warning(
+                            f"Gemini 서버가 일시적으로 혼잡합니다. "
+                            f"{wait_time}초 후 자동으로 다시 시도합니다. "
+                            f"({attempt + 1}/{MAX_RETRIES - 1})"
+                        )
+
+                        time.sleep(wait_time)
+
+                        continue
+
+                    else:
+
+                        st.error(
+                            "Gemini 서버가 계속 혼잡하여 "
+                            "소감문 생성에 실패했습니다.\n\n"
+                            "잠시 후 다시 시도해 주세요."
+                        )
+
+                        return None
+
+                else:
+
+                    st.error(
+                        f"Gemini API 오류가 발생했습니다: {e}"
+                    )
+
+                    return None
 
         return None
 
@@ -206,7 +286,7 @@ def generate_reflection(
 
 
 # ==========================================
-# 6. 세션 상태 초기화
+# 7. 세션 상태 초기화
 # ==========================================
 
 if "generated" not in st.session_state:
@@ -215,12 +295,9 @@ if "generated" not in st.session_state:
 if "draft_editor" not in st.session_state:
     st.session_state.draft_editor = ""
 
-if "previous_education" not in st.session_state:
-    st.session_state.previous_education = ""
-
 
 # ==========================================
-# 7. 교육 정보 입력
+# 8. 교육 정보 입력
 # ==========================================
 
 st.subheader("📌 1. 교육 정보 입력")
@@ -244,7 +321,7 @@ st.divider()
 
 
 # ==========================================
-# 8. 단어 선택
+# 9. 단어 선택
 # ==========================================
 
 st.subheader("💡 2. 소감문에 활용할 단어 선택")
@@ -265,16 +342,10 @@ word_count = len(selected_words)
 col1, col2 = st.columns(2)
 
 with col1:
-    st.metric(
-        "선택한 단어",
-        f"{word_count}개"
-    )
+    st.metric("선택한 단어", f"{word_count}개")
 
 with col2:
-    st.metric(
-        "선택 가능 단어",
-        "5~20개"
-    )
+    st.metric("선택 가능 단어", "5~20개")
 
 if word_count < 5:
 
@@ -286,11 +357,12 @@ else:
 
     st.success("단어 선택이 완료되었습니다!")
 
+
 st.divider()
 
 
 # ==========================================
-# 9. 간단한 소감 입력
+# 10. 간단한 소감 입력
 # ==========================================
 
 st.subheader("📝 3. 나의 간단한 소감 입력")
@@ -309,11 +381,12 @@ personal_opinion = st.text_area(
     height=120
 )
 
+
 st.divider()
 
 
 # ==========================================
-# 10. 소감문 생성 버튼
+# 11. 소감문 생성 버튼
 # ==========================================
 
 st.subheader("✨ 4. AI 소감문 작성")
@@ -323,6 +396,7 @@ generate_button = st.button(
     type="primary",
     use_container_width=True
 )
+
 
 if generate_button:
 
@@ -347,6 +421,7 @@ if generate_button:
         previous_draft = ""
 
         if st.session_state.generated:
+
             previous_draft = st.session_state.draft_editor
 
         result = generate_reflection(
@@ -360,15 +435,14 @@ if generate_button:
         if result:
 
             st.session_state.draft_editor = result
-            st.session_state.generated = True
 
-            st.session_state.previous_education = education
+            st.session_state.generated = True
 
             st.rerun()
 
 
 # ==========================================
-# 11. 생성된 소감문 수정 및 확인
+# 12. 생성된 소감문 수정 및 확인
 # ==========================================
 
 if st.session_state.generated:
@@ -424,7 +498,7 @@ if st.session_state.generated:
             f"목표보다 {abs(difference)}자 적습니다."
         )
 
-    # 선택 단어 포함 여부 확인
+    # 선택 단어 포함 여부 검사
 
     missing_words = [
         word
@@ -449,7 +523,7 @@ if st.session_state.generated:
             "선택한 단어가 모두 포함되어 있습니다!"
         )
 
-    # TXT 다운로드
+    # TXT 파일 다운로드
 
     st.download_button(
         label="📥 소감문 TXT 파일 다운로드",
@@ -459,14 +533,12 @@ if st.session_state.generated:
         use_container_width=True
     )
 
-    # 복사 편의를 위한 안내
-
     st.caption(
         "소감문을 수정한 후 다시 작성하기를 누르면 "
-        "현재 작성한 내용을 참고하여 새 소감문을 생성합니다."
+        "현재 내용을 참고하여 새로운 소감문을 생성합니다."
     )
 
-    # 초기화 버튼
+    # 새 소감문 작성
 
     if st.button(
         "🔄 처음부터 새로 작성하기",
@@ -474,14 +546,14 @@ if st.session_state.generated:
     ):
 
         st.session_state.generated = False
+
         st.session_state.draft_editor = ""
-        st.session_state.previous_education = ""
 
         st.rerun()
 
 
 # ==========================================
-# 12. 하단 안내
+# 13. 하단 안내
 # ==========================================
 
 st.divider()
@@ -494,4 +566,3 @@ st.caption(
     "AI가 작성한 소감문은 본인의 실제 경험과 생각에 맞게 "
     "확인하고 수정하여 사용해 주세요."
 )
-
